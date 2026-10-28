@@ -125,6 +125,7 @@ export class Surreal {
 	subscriptions: Map<string, Subscription> = new Map<string, Subscription>();
 	lives: Subscription[] = [];
 	killed: Set<string> = new Set<string>();
+	timedOut: Set<int64> = new Set<int64>();
 	deliveries: Delivery[] = [];
 	drainQueued: boolean = false;
 	readyWaiters: ((ready: Result<void, SurrealError>) => void)[] = [];
@@ -234,6 +235,7 @@ function dispatch(client: Surreal, bytes: uint8[]): void {
 function settle(client: Surreal, id: int64, reply: Result<CborValue, SurrealError>): void {
 	const waiting = client.pending.get(id);
 	if (waiting == null) {
+		if (client.timedOut.delete(id)) return;
 		client.options.onWarning(`reply for unknown request ${id}`);
 		return;
 	}
@@ -251,6 +253,7 @@ function drainDeliveries(client: Surreal): void {
 }
 
 function failPending(client: Surreal, failure: (method: string) => SurrealError): void {
+	client.timedOut = new Set<int64>();
 	const waiting = client.pending;
 	client.pending = new Map<int64, Pending>();
 	for (const entry of waiting.values()) entry.settle(Result.err(failure(entry.method)));
@@ -472,6 +475,7 @@ function sweep(client: Surreal): void {
 		const waiting = client.pending.get(id);
 		if (waiting == null) continue;
 		client.pending.delete(id);
+		client.timedOut.add(id);
 		waiting.settle(Result.err({
 			kind: ErrorKind.Timeout, method: waiting.method, afterMs: client.options.requestTimeoutMs,
 		}));
