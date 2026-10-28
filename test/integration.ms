@@ -217,6 +217,12 @@ async function run(): Promise<void> {
 		events[2] == LiveAction.Delete, `live delivers create, update, delete (${events.length})`);
 	check(fromCallback.length == 1 && fromCallback[0] == "live", "a live callback issues an RPC");
 
+	const slow = await db.query("SLEEP 3s");
+	check(!slow.ok && slow.error.kind == ErrorKind.Timeout, "a slow request times out alone");
+	const afterTimeout = await db.ping();
+	check(afterTimeout.ok && db.state == ConnectionState.Open, "the connection survives a request timeout");
+	await sleep(1500);
+
 	const before = states.length;
 	console.log(`idle for ${IDLE_MS} ms`);
 	await sleep(IDLE_MS);
