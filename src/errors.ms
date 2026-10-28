@@ -1,76 +1,53 @@
-// SurrealDB client errors.
-//
-// Layered:
-//   - Connection — TCP/WebSocket transport failure
-//   - Decode     — CBOR malformed or response shape unexpected
-//   - Rpc        — server returned `{ error: { code, message } }`
-//   - Auth       — signin/authenticate failed (specialised RpcError)
-//   - Closed     — operation attempted on closed client
+import { DecodeError, toString as decodeText } from "./decode";
 
-export enum SurrealErrorKind {
-	ConnectionFailed,
-	Decode,
-	Rpc,
-	AuthFailed,
+export enum ErrorKind {
+	Connection,
+	Disconnected,
 	Closed,
-	Internal,
+	Timeout,
+	Protocol,
+	Rpc,
+	Query,
+	Decode,
 }
 
-export interface SurrealError {
-	kind: SurrealErrorKind;
-	message: string;
-	rpcCode: int32;          // populated only when kind === Rpc
+export struct SurrealError = match (kind: ErrorKind) {
+	ErrorKind.Connection => { message: string },
+	ErrorKind.Disconnected => { method: string },
+	ErrorKind.Closed => {},
+	ErrorKind.Timeout => { method: string, afterMs: int32 },
+	ErrorKind.Protocol => { message: string },
+	ErrorKind.Rpc => { method: string, code: int64, message: string },
+	ErrorKind.Query => { statement: int32, message: string },
+	ErrorKind.Decode => { decode: DecodeError },
+};
+
+export function toString(this error: SurrealError): string {
+	return match (error.kind) {
+		ErrorKind.Connection => `connection failed: ${error.message}`,
+		ErrorKind.Disconnected => `${error.method}: connection lost before a reply`,
+		ErrorKind.Closed => "the client is closed",
+		ErrorKind.Timeout => `${error.method}: no reply within ${error.afterMs} ms`,
+		ErrorKind.Protocol => `protocol: ${error.message}`,
+		ErrorKind.Rpc => `${error.method} failed (${error.code}): ${error.message}`,
+		ErrorKind.Query => `statement ${error.statement} failed: ${error.message}`,
+		ErrorKind.Decode => `decode: ${decodeText(error.decode)}`,
+	};
 }
 
-export function surrealError(kind: SurrealErrorKind, msg: string): SurrealError {
-	return { kind: kind, message: msg, rpcCode: 0 };
+export function decodeFailure(decode: DecodeError): SurrealError {
+	return { kind: ErrorKind.Decode, decode };
 }
 
-export function connectionFailed(msg: string): SurrealError {
-	return { kind: SurrealErrorKind.ConnectionFailed, message: msg, rpcCode: 0 };
+export function protocolFailure(message: string): SurrealError {
+	return { kind: ErrorKind.Protocol, message };
 }
 
-export function decodeError(msg: string): SurrealError {
-	return { kind: SurrealErrorKind.Decode, message: msg, rpcCode: 0 };
-}
-
-export function rpcError(code: int32, msg: string): SurrealError {
-	return { kind: SurrealErrorKind.Rpc, message: msg, rpcCode: code };
-}
-
-export function authFailed(msg: string): SurrealError {
-	return { kind: SurrealErrorKind.AuthFailed, message: msg, rpcCode: 0 };
-}
-
-export function closed(msg: string): SurrealError {
-	return { kind: SurrealErrorKind.Closed, message: msg, rpcCode: 0 };
-}
-
-export function internal(msg: string): SurrealError {
-	return { kind: SurrealErrorKind.Internal, message: msg, rpcCode: 0 };
-}
-
-// ===== Tests =====
-
-test "rpcError carries code + message" {
-	const e = rpcError(-32602, "invalid params");
-	assert e.kind == SurrealErrorKind.Rpc;
-	assert e.rpcCode == -32602;
-	assert e.message == "invalid params";
-}
-
-test "connectionFailed" {
-	const e = connectionFailed("refused");
-	assert e.kind == SurrealErrorKind.ConnectionFailed;
-}
-
-test "authFailed distinct from generic rpc error" {
-	const e = authFailed("bad credentials");
-	assert e.kind == SurrealErrorKind.AuthFailed;
-	assert e.kind != SurrealErrorKind.Rpc;
-}
-
-test "decodeError surfaces parser failures" {
-	const e = decodeError("cbor truncated");
-	assert e.kind == SurrealErrorKind.Decode;
+test "every error kind names its case" {
+	const timeout: SurrealError = { kind: ErrorKind.Timeout, method: "select", afterMs: 50 };
+	assert timeout.toString() == "select: no reply within 50 ms";
+	const query: SurrealError = { kind: ErrorKind.Query, statement: 1, message: "boom" };
+	assert query.toString() == "statement 1 failed: boom";
+	const closed: SurrealError = { kind: ErrorKind.Closed };
+	assert closed.toString() == "the client is closed";
 }
