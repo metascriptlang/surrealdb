@@ -1,258 +1,557 @@
-// SurrealDB client — base layer.
-//
-// Owns: connection state (`SurrealClient`), socket open/close, internal
-// CBOR-RPC dispatch (`rpc`/`rpcVoid`/`rpcText`), and the live-notification
-// drain that runs on every read.
-//
-// User-facing wrappers live in sibling files:
-//   - auth.ms   : signin/signup/authenticate/invalidate + use/letVar/unsetVar/reset/info/version
-//   - crud.ms   : selectRaw/createRaw/... + recordId + exists + relate/insertRelation + patch + run + queryStr/query
-//   - typed.ms  : Surreal class + macro-driven typed decode
-//   - live.ms   : LIVE SELECT subscriptions + dispatch loop
-
-import { connectSync, sendBinarySync, recvSync, closeSync, WsClient, WsCloseCode, WsMessageKind, ConnectOptions } from "std/core/websocket";
-import { CborKind, CborValue } from "std/serialize/cbor/types";
-import { cborText, cborTextMap, cborArray } from "std/serialize/cbor/builder";
-import { getDynamicField, asString, length } from "std/serialize/cbor/accessors";
-import { decodeAll } from "std/serialize/cbor/decoder";
-import { buildRequest, RpcResponse } from "./rpc";
+import { close as closeFd } from "std/net";
 import {
-	SurrealError, SurrealErrorKind,
-	connectionFailed, decodeError, rpcError, authFailed, closed, internal,
-} from "./errors";
+	connect as connectSocket, ConnectOptions as SocketOptions, WsClient, WsCloseCode, WsMessageKind, WsState,
+	closeSync as closeSocket, recv, sendBinarySync,
+} from "std/core/websocket";
+import { CborKind, CborValue } from "std/serialize/cbor/types";
+import { cborBool, cborText, cborTextMap } from "std/serialize/cbor/builder";
+import { LiveId, Table, tableValue } from "./ids";
+import { IncomingKind, LiveAction, encodeRequest, liveIdOf, parseIncoming, statementResults } from "./codec";
+import { ErrorKind, SurrealError, protocolFailure, toString as errorText } from "./errors";
 
-// ===== Live-subscription support =====
+@include("runtime/io/engine.h");
+extern function msIoEngineCancelFd_ms(fd: int32): void;
 
-// One registered LIVE callback. SurrealDB v3 keys live notifications by a
-// UUID Tag (CBOR tag wrapping 16 raw bytes), not by the request id of the
-// LIVE-SELECT call that registered the subscription. We keep the Tag as a
-// raw CborValue and match notifications by deep equality on (tagNum, bytes).
-export interface LiveSubscription {
-	uuid: CborValue;                                // the UUID Tag from LIVE response
-	callback: (notification: CborValue) => void;    // called per push frame
+export enum ConnectionState {
+	Connecting,
+	Restoring,
+	Open,
+	Reconnecting,
+	Closed,
 }
 
-// ===== Client state =====
-
-export interface SurrealClient {
-	ws: WsClient;
-	nextId: int32;
-	open: boolean;
-	_liveSubs: LiveSubscription[];   // active subscriptions; linear scan on dispatch (~N usually 1-2)
+export interface ClientOptions {
+	requestTimeoutMs: int32;
+	keepaliveMs: int32;
+	reconnect: boolean;
+	backoffInitialMs: int32;
+	backoffMaxMs: int32;
+	onWarning: (message: string) => void;
+	onState: (state: ConnectionState) => void;
 }
 
-// ===== Public connect =====
-
-export function connectSurreal(url: string): Result<SurrealClient, SurrealError> {
-	const wsOpts: ConnectOptions = {
-		subprotocols: ["cbor"],
-		extraHeaders: [],
-		recvSendTimeoutMs: 30000,
+export function clientOptions(): ClientOptions {
+	return {
+		requestTimeoutMs: 10000,
+		keepaliveMs: 15000,
+		reconnect: true,
+		backoffInitialMs: 100,
+		backoffMaxMs: 5000,
+		onWarning: (message: string) => { console.error(`surreal: ${message}`); },
+		onState: (state: ConnectionState) => {},
 	};
-	const wsResult = connectSync(url, wsOpts);
-	if (!wsResult.ok) return Result.err(connectionFailed("ws connect: " + wsResult.error.message));
-	const ws = wsResult.value;
-	if (ws.subprotocol != "cbor") {
-		// Server didn't negotiate cbor — we can't speak any other format.
-		ws.closeSync(WsCloseCode.UnsupportedData as int32, "");
-		return Result.err(connectionFailed("server did not negotiate 'cbor' subprotocol (got '" + ws.subprotocol + "')"));
-	}
-	const liveSubs: LiveSubscription[] = [];
-	return Result.ok({ ws: ws, nextId: 1 as int32, open: true, _liveSubs: liveSubs });
 }
 
-// ===== Internal helpers (exported for sibling modules in std/surreal/) =====
+export enum AccessLevel {
+	Root,
+	Namespace,
+	Database,
+	Record,
+}
 
-// Deep-equal a CBOR Tag (used for matching live UUID notifications against
-// registered subscriptions). Surreal sends UUIDs as a Tag wrapping either
-// raw 16-byte Bytes or a Text representation; we handle both.
-export function cborTagEquals(a: CborValue, b: CborValue): boolean {
-	if (a.kind != CborKind.Tag || b.kind != CborKind.Tag) return false;
-	if (a.tagNum != b.tagNum) return false;
-	const ai = a.tagged;
-	const bi = b.tagged;
-	if (ai.kind != bi.kind) return false;
-	if (ai.kind == CborKind.Text && bi.kind == CborKind.Text) {
-		return ai.textVal == bi.textVal;
+export struct Credentials = match (level: AccessLevel) {
+	AccessLevel.Root => { username: string, password: string },
+	AccessLevel.Namespace => { namespace: string, username: string, password: string },
+	AccessLevel.Database => { namespace: string, database: string, username: string, password: string },
+	AccessLevel.Record => { namespace: string, database: string, access: string, variables: CborValue },
+};
+
+export enum LiveSourceKind {
+	Table,
+	Query,
+}
+
+export struct LiveSource = match (kind: LiveSourceKind) {
+	LiveSourceKind.Table => { table: Table, diff: boolean },
+	LiveSourceKind.Query => { sql: string, vars: CborValue },
+};
+
+export struct LiveNotification {
+	action: LiveAction;
+	record: CborValue;
+	data: CborValue;
+}
+
+export type LiveHandler = (notification: LiveNotification) => void;
+
+export class Subscription {
+	id: LiveId;
+	source: LiveSource;
+	handler: LiveHandler;
+	active: boolean = true;
+	constructor(id: LiveId, source: LiveSource, handler: LiveHandler) {
+		this.id = id;
+		this.source = source;
+		this.handler = handler;
 	}
-	if (ai.kind == CborKind.Bytes && bi.kind == CborKind.Bytes) {
-		if (ai.bytesVal.byteLength != bi.bytesVal.byteLength) return false;
-		const n = ai.bytesVal.byteLength;
-		for (let i: int64 = 0; i < n; i = i + 1) {
-			if (ai.bytesVal.byteAt(i as int32) != bi.bytesVal.byteAt(i as int32)) return false;
+}
+
+type Settle = (reply: Result<CborValue, SurrealError>) => void;
+
+struct Pending {
+	method: string;
+	settle: Settle;
+	deadline: number;
+}
+
+struct Delivery {
+	subscription: Subscription;
+	notification: LiveNotification;
+}
+
+class SocketLease {
+	fd: int32 = -1;
+}
+
+function onDestroy(this lease: SocketLease): void {
+	if (lease.fd >= 0) closeFd(lease.fd);
+}
+
+export class Surreal {
+	url: string;
+	options: ClientOptions;
+	state: ConnectionState = ConnectionState.Connecting;
+	socket: WsClient | null = null;
+	lease: SocketLease = new SocketLease();
+	generation: int64 = 0;
+	nextId: int64 = 1;
+	pending: Map<int64, Pending> = new Map<int64, Pending>();
+	lastFrameAt: number = 0;
+	credentials: Credentials | null = null;
+	token: string | null = null;
+	namespace: string | null = null;
+	database: string | null = null;
+	params: Map<string, CborValue> = new Map<string, CborValue>();
+	subscriptions: Map<string, Subscription> = new Map<string, Subscription>();
+	lives: Subscription[] = [];
+	killed: Set<string> = new Set<string>();
+	deliveries: Delivery[] = [];
+	drainQueued: boolean = false;
+	readyWaiters: ((ready: Result<void, SurrealError>) => void)[] = [];
+	sweepTimer: number = -1;
+	keepaliveTimer: number = -1;
+	constructor(url: string, options: ClientOptions) {
+		this.url = url;
+		this.options = options;
+	}
+}
+
+function setState(client: Surreal, state: ConnectionState): void {
+	if (client.state == state) return;
+	client.state = state;
+	client.options.onState(state);
+	if (state != ConnectionState.Open && state != ConnectionState.Closed) return;
+	const waiters = client.readyWaiters;
+	client.readyWaiters = [];
+	const outcome: Result<void, SurrealError> = state == ConnectionState.Open
+		? Result.ok(null)
+		: Result.err({ kind: ErrorKind.Closed });
+	for (const waiter of waiters) waiter(outcome);
+}
+
+async function openSocket(client: Surreal): Promise<Result<WsClient, SurrealError>> {
+	const options: SocketOptions = { subprotocols: ["cbor"], extraHeaders: [], recvSendTimeoutMs: 0 };
+	const opened = await connectSocket(client.url, options);
+	if (!opened.ok) return Result.err({ kind: ErrorKind.Connection, message: opened.error.message });
+	const socket = opened.value;
+	if (socket.subprotocol != "cbor") {
+		closeSocket(socket, WsCloseCode.UnsupportedData as int32, "");
+		return Result.err({
+			kind: ErrorKind.Connection,
+			message: `server did not accept the cbor subprotocol (got '${socket.subprotocol}')`,
+		});
+	}
+	return Result.ok(socket);
+}
+
+function attach(client: Surreal, socket: WsClient): void {
+	client.generation += 1;
+	client.socket = socket;
+	client.lease.fd = socket.fd;
+	client.lastFrameAt = Date.now();
+	readLoop(client, socket, client.generation);
+}
+
+async function readLoop(client: Surreal, socket: WsClient, generation: int64): Promise<void> {
+	while (client.generation == generation) {
+		const message = await socket.recv();
+		if (client.generation != generation) return;
+		if (!message.ok) {
+			lost(client, generation, message.error.message, true);
+			return;
 		}
-		return true;
-	}
-	return false;
-}
-
-// Try to dispatch an already-decoded frame as a live notification. Returns
-// true if the frame was a notification (regardless of whether any callback
-// was registered for it — unmatched notifications are silently dropped).
-// False means "this is a regular response, parse it normally".
-//
-// Notification shape (verified against Surreal v3 with LIVE SELECT):
-//   { result: Map { id: Tag(UUID), action: Text, record: Tag, result: Map, session: Tag } }
-// — no top-level `id` field, so a missing-id parse failure on the regular
-// path is the discriminator.
-//
-// Caveat: the matched callback runs SYNCHRONOUSLY on the caller's stack
-// (the rpc() loop or dispatchOnce()). A slow callback delays delivery of
-// the original RPC's response by the same amount.
-export function tryDispatchNotification(c: SurrealClient, root: CborValue): boolean {
-	if (root.kind != CborKind.Map) return false;
-	// A real RPC response always carries top-level `id: Text`. If we see one,
-	// not a notification — let the caller parse it as a response.
-	const idField = getDynamicField(root, "id");
-	if (idField.kind == CborKind.Text) return false;
-	// Otherwise inspect result.id for a Tag.
-	const result = getDynamicField(root, "result");
-	if (result.kind != CborKind.Map) return false;
-	const liveId = getDynamicField(result, "id");
-	if (liveId.kind != CborKind.Tag) return false;
-	for (const sub of c._liveSubs) {
-		if (cborTagEquals(sub.uuid, liveId)) {
-			sub.callback(result);
-			return true;
+		client.lastFrameAt = Date.now();
+		const frame = message.value;
+		if (frame.kind == WsMessageKind.Close) {
+			lost(client, generation, "the server closed the connection", true);
+			return;
 		}
-	}
-	// Notification for an unknown subscription — drop silently.
-	return true;
-}
-
-// Parse an already-decoded CborValue into an RpcResponse. Returns
-// Result.err on shape violations.
-function decodedToResponse(root: CborValue): Result<RpcResponse, SurrealError> {
-	if (root.kind != CborKind.Map) {
-		return Result.err(decodeError("response is not a CBOR Map (kind=" + root.kind.toString() + ")"));
-	}
-	const idField = getDynamicField(root, "id");
-	if (idField.kind != CborKind.Text) {
-		return Result.err(decodeError("response missing or non-text id field"));
-	}
-	const id = asString(idField);
-	const errorField = getDynamicField(root, "error");
-	if (errorField.kind != CborKind.Null) {
-		if (errorField.kind != CborKind.Map) {
-			return Result.err(decodeError("response.error is not a Map"));
+		if (frame.kind != WsMessageKind.Binary) {
+			client.options.onWarning("ignored a non-binary frame");
+			continue;
 		}
-		const code = getDynamicField(errorField, "code");
-		const message = getDynamicField(errorField, "message");
-		const codeI = code.kind == CborKind.Int ? code.intVal as int32 : 0 as int32;
-		const messageS = message.kind == CborKind.Text ? asString(message) : "(no message)";
-		const empty: CborValue = { kind: CborKind.Null };
-		return Result.ok({ id: id, ok: false, result: empty, error: rpcError(codeI, messageS) });
+		dispatch(client, frame.data);
 	}
-	const resultField = getDynamicField(root, "result");
-	const placeholder: SurrealError = { kind: SurrealErrorKind.Internal, message: "", rpcCode: 0 };
-	return Result.ok({ id: id, ok: true, result: resultField, error: placeholder });
 }
 
-// ===== Internal RPC dispatch =====
-
-function nextRequestId(c: SurrealClient): string {
-	const id = c.nextId.toString();
-	c.nextId = c.nextId + 1;
-	return id;
+function dispatch(client: Surreal, bytes: uint8[]): void {
+	const parsed = parseIncoming(bytes);
+	if (!parsed.ok) {
+		client.options.onWarning(errorText(parsed.error));
+		return;
+	}
+	const incoming = parsed.value;
+	match (incoming.kind) {
+		IncomingKind.Reply => settle(client, incoming.id, Result.ok(incoming.result)),
+		IncomingKind.Failure => {
+			const waiting = client.pending.get(incoming.id);
+			const method = waiting == null ? "?" : waiting.method;
+			settle(client, incoming.id, Result.err({
+				kind: ErrorKind.Rpc, method, code: incoming.code, message: incoming.message,
+			}));
+		},
+		IncomingKind.Notification => {
+			const subscription = client.subscriptions.get(incoming.live as string);
+			if (subscription == null && incoming.action == LiveAction.Killed && client.killed.delete(incoming.live as string)) {
+				return;
+			}
+			if (subscription == null) {
+				client.options.onWarning(`${incoming.action.toString()} notification for unknown live query ${incoming.live as string}`);
+				return;
+			}
+			client.deliveries.push({
+				subscription,
+				notification: { action: incoming.action, record: incoming.record, data: incoming.data },
+			});
+			if (!client.drainQueued) {
+				client.drainQueued = true;
+				setTimeout(() => drainDeliveries(client), 0);
+			}
+		},
+	}
 }
 
-// Tear the connection down on transport failure: mark closed AND force the
-// underlying ws fd shut so we don't leak it through `close()`'s open-check.
-function abortConnection(c: SurrealClient): void {
-	if (!c.open) return;
-	c.open = false;
-	c.ws.closeSync(WsCloseCode.InternalError as int32, "");
+function settle(client: Surreal, id: int64, reply: Result<CborValue, SurrealError>): void {
+	const waiting = client.pending.get(id);
+	if (waiting == null) {
+		client.options.onWarning(`reply for unknown request ${id}`);
+		return;
+	}
+	client.pending.delete(id);
+	waiting.settle(reply);
 }
 
-// Convenience wrapper for RPCs whose result we don't surface to the caller
-// (use, letVar, unsetVar, invalidate, ping, kill). Maps `Result.ok(_) → ()`
-// and propagates errors as-is.
-export function rpcVoid(c: SurrealClient, method: string, params: CborValue[]): Result<void, SurrealError> {
-	const r = rpc(c, method, params);
-	if (!r.ok) return Result.err(r.error);
+function drainDeliveries(client: Surreal): void {
+	client.drainQueued = false;
+	const batch = client.deliveries;
+	client.deliveries = [];
+	for (const delivery of batch) {
+		if (delivery.subscription.active) delivery.subscription.handler(delivery.notification);
+	}
+}
+
+function failPending(client: Surreal, failure: (method: string) => SurrealError): void {
+	const waiting = client.pending;
+	client.pending = new Map<int64, Pending>();
+	for (const entry of waiting.values()) entry.settle(Result.err(failure(entry.method)));
+}
+
+function releaseSocket(client: Surreal, readerPending: boolean): void {
+	const socket = client.socket;
+	client.socket = null;
+	client.lease.fd = -1;
+	if (socket == null || socket.state == WsState.Closed || !readerPending) return;
+	msIoEngineCancelFd_ms(socket.fd);
+}
+
+function lost(client: Surreal, generation: int64, reason: string, fromReader: boolean): void {
+	if (client.generation != generation || client.state == ConnectionState.Closed) return;
+	client.generation += 1;
+	releaseSocket(client, !fromReader);
+	failPending(client, (method: string) => ({ kind: ErrorKind.Disconnected, method }));
+	if (!client.options.reconnect) {
+		finish(client);
+		return;
+	}
+	client.options.onWarning(`connection lost (${reason}); reconnecting`);
+	setState(client, ConnectionState.Reconnecting);
+	reconnectLoop(client, client.generation);
+}
+
+function sleep(ms: int32): Promise<void> {
+	return new Promise<void>((resolve) => {
+		setTimeout(() => resolve(), ms);
+	});
+}
+
+async function reconnectLoop(client: Surreal, generation: int64): Promise<void> {
+	let delay = client.options.backoffInitialMs;
+	while (client.generation == generation && client.state == ConnectionState.Reconnecting) {
+		await sleep(delay);
+		if (client.generation != generation || client.state != ConnectionState.Reconnecting) return;
+		delay = Math.min(delay * 2, client.options.backoffMaxMs) as int32;
+		const opened = await openSocket(client);
+		if (client.state != ConnectionState.Reconnecting) {
+			if (opened.ok) closeSocket(opened.value, WsCloseCode.Normal as int32, "");
+			return;
+		}
+		if (!opened.ok) {
+			client.options.onWarning(`reconnect failed: ${errorText(opened.error)}`);
+			continue;
+		}
+		attach(client, opened.value);
+		setState(client, ConnectionState.Restoring);
+		const restored = await restore(client);
+		if (client.state != ConnectionState.Restoring) return;
+		if (restored.ok) {
+			setState(client, ConnectionState.Open);
+			return;
+		}
+		client.options.onWarning(`session restore failed: ${errorText(restored.error)}`);
+		client.generation += 1;
+		generation = client.generation;
+		releaseSocket(client, true);
+		failPending(client, (method: string) => ({ kind: ErrorKind.Disconnected, method }));
+		setState(client, ConnectionState.Reconnecting);
+	}
+}
+
+async function restore(client: Surreal): Promise<Result<void, SurrealError>> {
+	const credentials = client.credentials;
+	const token = client.token;
+	if (credentials != null) {
+		const signed = await request(client, "signin", [credentialsValue(credentials)], true);
+		if (!signed.ok) return Result.err(signed.error);
+	} else if (token != null) {
+		const authed = await request(client, "authenticate", [cborText(token)], true);
+		if (!authed.ok) return Result.err(authed.error);
+	}
+	const namespace = client.namespace;
+	const database = client.database;
+	if (namespace != null || database != null) {
+		const used = await request(client, "use", [optionalText(namespace), optionalText(database)], true);
+		if (!used.ok) return Result.err(used.error);
+	}
+	for (const name of client.params.keys()) {
+		const value = client.params.get(name);
+		if (value == null) continue;
+		const set = await request(client, "let", [cborText(name), value], true);
+		if (!set.ok) return Result.err(set.error);
+	}
+	client.subscriptions = new Map<string, Subscription>();
+	client.killed = new Set<string>();
+	for (const subscription of client.lives) {
+		const started = await startLive(client, subscription, true);
+		if (!started.ok) return Result.err(started.error);
+	}
 	return Result.ok(null);
 }
 
-// RPC that expects a Text result. Wraps `rpc` + kind check + asString.
-// `label` is folded into the error message on shape mismatch.
-export function rpcText(c: SurrealClient, method: string, params: CborValue[], label: string): Result<string, SurrealError> {
-	const r = rpc(c, method, params);
-	if (!r.ok) return Result.err(r.error);
-	if (r.value.kind != CborKind.Text) {
-		return Result.err(decodeError(label + ": expected Text, got kind=" + r.value.kind.toString()));
-	}
-	return Result.ok(asString(r.value));
+function optionalText(text: string | null): CborValue {
+	return text == null ? { kind: CborKind.Null } : cborText(text);
 }
 
-// Map a server-side Rpc error to AuthFailed; pass through transport errors.
-// Used by signin / signup / authenticate to surface bad-credentials as a
-// dedicated kind callers can branch on.
-export function mapAuthErr(err: SurrealError): SurrealError {
-	if (err.kind == SurrealErrorKind.Rpc) return authFailed(err.message);
-	return err;
+export function credentialsValue(credentials: Credentials): CborValue {
+	return match (credentials.level) {
+		AccessLevel.Root => cborTextMap(
+			["user", "pass"],
+			[cborText(credentials.username), cborText(credentials.password)],
+		),
+		AccessLevel.Namespace => cborTextMap(
+			["NS", "user", "pass"],
+			[cborText(credentials.namespace), cborText(credentials.username), cborText(credentials.password)],
+		),
+		AccessLevel.Database => cborTextMap(
+			["NS", "DB", "user", "pass"],
+			[
+				cborText(credentials.namespace), cborText(credentials.database),
+				cborText(credentials.username), cborText(credentials.password),
+			],
+		),
+		AccessLevel.Record => recordCredentials(credentials.namespace, credentials.database, credentials.access, credentials.variables),
+	};
 }
 
-// One in-flight request → wait for matching response. Drains live
-// notifications inline so callers running mixed RPC + LIVE workloads
-// don't need a separate dispatch task.
-export function rpc(c: SurrealClient, method: string, params: CborValue[]): Result<CborValue, SurrealError> {
-	if (!c.open) return Result.err(closed("client closed"));
-	const id = nextRequestId(c);
-	const reqBytes = buildRequest(id, method, params);
-	const sendResult = c.ws.sendBinarySync(reqBytes);
-	if (!sendResult.ok) {
-		abortConnection(c);
-		return Result.err(connectionFailed("send: " + sendResult.error.message));
-	}
-
-	// Drain until we see a response with the matching id. Live-subscription
-	// notifications interleave with responses on the same connection; we
-	// dispatch them to registered callbacks inline.
-	while (true) {
-		const recvResult = c.ws.recvSync();
-		if (!recvResult.ok) {
-			abortConnection(c);
-			return Result.err(connectionFailed("recv: " + recvResult.error.message));
+function recordCredentials(namespace: string, database: string, access: string, variables: CborValue): CborValue {
+	const keys: CborValue[] = [cborText("NS"), cborText("DB"), cborText("AC")];
+	const values: CborValue[] = [cborText(namespace), cborText(database), cborText(access)];
+	if (variables.kind == CborKind.Map) {
+		for (let i: int32 = 0; i < variables.keys.length; i += 1) {
+			keys.push(variables.keys[i]);
+			values.push(variables.values[i]);
 		}
-		const msg = recvResult.value;
-		if (msg.kind == WsMessageKind.Close) {
-			abortConnection(c);
-			return Result.err(closed("server closed connection"));
-		}
-		if (msg.kind != WsMessageKind.Binary) continue;   // text frames aren't Surreal RPC
-		const dr = decodeAll(msg.data);
-		if (!dr.ok) return Result.err(decodeError("cbor parse: " + dr.error));
-		// Notification first — Surreal notifications have no top-level `id`
-		// field so they'd fail the regular response parse.
-		if (tryDispatchNotification(c, dr.value)) continue;
-		const parsed = decodedToResponse(dr.value);
-		if (!parsed.ok) return Result.err(parsed.error);
-		const resp = parsed.value;
-		if (resp.id != id) continue;   // stray mismatched response — drop & keep draining
-		if (!resp.ok) return Result.err(resp.error);
-		return Result.ok(resp.result);
 	}
-	// unreachable — while(true) only exits via return
-	return Result.err(internal("rpc loop exited unexpectedly"));
+	return { kind: CborKind.Map, keys, values };
 }
 
-// ===== Connection lifecycle =====
-
-// Keepalive ping — useful behind idle proxies.
-export function ping(this c: SurrealClient): Result<void, SurrealError> {
-	return rpcVoid(c, "ping", []);
+export function startLive(
+	client: Surreal,
+	subscription: Subscription,
+	restoring: boolean,
+): Promise<Result<void, SurrealError>> {
+	return new Promise<Result<void, SurrealError>>((resolve) => {
+		const source = subscription.source;
+		const register = (reply: Result<CborValue, SurrealError>) => {
+			const id = liveIdFromReply(source, reply);
+			if (!id.ok) {
+				resolve(Result.err(id.error));
+				return;
+			}
+			subscription.id = id.value;
+			client.subscriptions.set(id.value as string, subscription);
+			resolve(Result.ok(null));
+		};
+		match (source.kind) {
+			LiveSourceKind.Table => send(
+				client, "live", [tableValue(source.table), cborBool(source.diff)], restoring, register,
+			),
+			LiveSourceKind.Query => send(client, "query", [cborText(source.sql), source.vars], restoring, register),
+		}
+	});
 }
 
-// Close the connection cleanly. Idempotent.
-export function close(this c: SurrealClient): Result<void, SurrealError> {
-	if (!c.open) return Result.ok(null);
-	c.open = false;
-	const cr = c.ws.closeSync(WsCloseCode.Normal as int32, "bye");
-	if (!cr.ok) return Result.err(connectionFailed("ws close: " + cr.error.message));
-	return Result.ok(null);
+function liveIdFromReply(source: LiveSource, reply: Result<CborValue, SurrealError>): Result<LiveId, SurrealError> {
+	if (!reply.ok) return Result.err(reply.error);
+	let value = reply.value;
+	if (source.kind == LiveSourceKind.Query) {
+		const statements = statementResults(value);
+		if (!statements.ok) return Result.err(statements.error);
+		if (statements.value.length != 1) {
+			return Result.err(protocolFailure("a live query must be exactly one LIVE SELECT statement"));
+		}
+		value = statements.value[0];
+	}
+	const id = liveIdOf(value);
+	if (id == null) return Result.err(protocolFailure("live query did not return a uuid"));
+	return Result.ok(id);
 }
 
-// Mark the connection torn down without sending a close frame. Exported for
-// the dispatch loop in live.ms (transport errors there must abort the same
-// way as inside rpc()).
-export function abortConn(c: SurrealClient): void { abortConnection(c); }
+export function request(
+	client: Surreal,
+	method: string,
+	params: CborValue[],
+	restoring: boolean = false,
+): Promise<Result<CborValue, SurrealError>> {
+	return new Promise<Result<CborValue, SurrealError>>((resolve) => {
+		send(client, method, params, restoring, resolve);
+	});
+}
+
+function send(client: Surreal, method: string, params: CborValue[], restoring: boolean, settle: Settle): void {
+	const usable = client.state == ConnectionState.Open ||
+		(restoring && client.state == ConnectionState.Restoring);
+	const socket = client.socket;
+	if (!usable || socket == null) {
+		const failure: SurrealError = client.state == ConnectionState.Closed
+			? { kind: ErrorKind.Closed }
+			: { kind: ErrorKind.Disconnected, method };
+		settle(Result.err(failure));
+		return;
+	}
+	const id = client.nextId;
+	client.nextId += 1;
+	client.pending.set(id, { method, settle, deadline: Date.now() + client.options.requestTimeoutMs });
+	// Parked at ~/metascript/.inbox/compiler/2026-10-28-io-engine-holds-one-request-per-fd.md: an async send drops the reader's recv.
+	const sent = socket.sendBinarySync(encodeRequest(id, method, params));
+	if (!sent.ok) {
+		client.pending.delete(id);
+		settle(Result.err({ kind: ErrorKind.Disconnected, method }));
+		lost(client, client.generation, sent.error.message, false);
+	}
+}
+
+function sweep(client: Surreal): void {
+	if (client.pending.size == 0) return;
+	const now = Date.now();
+	const expired: int64[] = [];
+	for (const id of client.pending.keys()) {
+		const waiting = client.pending.get(id);
+		if (waiting != null && waiting.deadline <= now) expired.push(id);
+	}
+	for (const id of expired) {
+		const waiting = client.pending.get(id);
+		if (waiting == null) continue;
+		client.pending.delete(id);
+		waiting.settle(Result.err({
+			kind: ErrorKind.Timeout, method: waiting.method, afterMs: client.options.requestTimeoutMs,
+		}));
+	}
+}
+
+async function keepalive(client: Surreal): Promise<void> {
+	if (client.state != ConnectionState.Open) return;
+	if (Date.now() - client.lastFrameAt < client.options.keepaliveMs) return;
+	const generation = client.generation;
+	const pong = await request(client, "ping", []);
+	if (pong.ok || client.generation != generation) return;
+	if (pong.error.kind == ErrorKind.Timeout) {
+		lost(client, generation, "keepalive ping timed out", false);
+	}
+}
+
+function startTimers(client: Surreal): void {
+	const resolution = Math.max(10, Math.min(250, client.options.requestTimeoutMs / 10));
+	client.sweepTimer = setInterval(() => sweep(client), resolution);
+	const interval = Math.max(100, client.options.keepaliveMs / 2);
+	client.keepaliveTimer = setInterval(() => { keepalive(client); }, interval);
+}
+
+function finish(client: Surreal): void {
+	if (client.sweepTimer >= 0) clearInterval(client.sweepTimer);
+	if (client.keepaliveTimer >= 0) clearInterval(client.keepaliveTimer);
+	client.sweepTimer = -1;
+	client.keepaliveTimer = -1;
+	failPending(client, (method: string) => ({ kind: ErrorKind.Closed }));
+	for (const subscription of client.lives) subscription.active = false;
+	client.lives = [];
+	client.subscriptions = new Map<string, Subscription>();
+	setState(client, ConnectionState.Closed);
+}
+
+export async function connect(
+	url: string,
+	options: ClientOptions = clientOptions(),
+): Promise<Result<Surreal, SurrealError>> {
+	const client = new Surreal(url, options);
+	const opened = await openSocket(client);
+	if (!opened.ok) return Result.err(opened.error);
+	attach(client, opened.value);
+	startTimers(client);
+	setState(client, ConnectionState.Open);
+	return Result.ok(client);
+}
+
+export function close(this client: Surreal): void {
+	if (client.state == ConnectionState.Closed) return;
+	client.generation += 1;
+	releaseSocket(client, true);
+	finish(client);
+}
+
+export function ready(this client: Surreal): Promise<Result<void, SurrealError>> {
+	return new Promise<Result<void, SurrealError>>((resolve) => {
+		if (client.state == ConnectionState.Open) resolve(Result.ok(null));
+		else if (client.state == ConnectionState.Closed) resolve(Result.err({ kind: ErrorKind.Closed }));
+		else client.readyWaiters.push(resolve);
+	});
+}
+
+function keysOf(value: CborValue): string {
+	if (value.kind != CborKind.Map) return "";
+	const names: string[] = [];
+	for (const key of value.keys) names.push(key.kind == CborKind.Text ? key.textVal : "?");
+	return names.join(",");
+}
+
+test "each access level signs in with the server's field names" {
+	assert keysOf(credentialsValue({ level: AccessLevel.Root, username: "u", password: "p" })) == "user,pass";
+	assert keysOf(credentialsValue({ level: AccessLevel.Namespace, namespace: "n", username: "u", password: "p" })) ==
+		"NS,user,pass";
+	assert keysOf(credentialsValue({
+		level: AccessLevel.Database, namespace: "n", database: "d", username: "u", password: "p",
+	})) == "NS,DB,user,pass";
+	assert keysOf(credentialsValue({
+		level: AccessLevel.Record, namespace: "n", database: "d", access: "a",
+		variables: cborTextMap(["email"], [cborText("e")]),
+	})) == "NS,DB,AC,email";
+}
