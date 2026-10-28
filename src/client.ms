@@ -445,6 +445,7 @@ function send(client: Surreal, method: string, params: CborValue[], restoring: b
 		(restoring && client.state == ConnectionState.Restoring);
 	const socket = client.socket;
 	if (!usable || socket == null) {
+		// Parked at ~/metascript/.inbox/compiler/2026-10-28-result-ok-of-a-struct-is-not-assignable-to-a-nullable-result.md: the typed local carries the variant union.
 		const failure: SurrealError = client.state == ConnectionState.Closed
 			? { kind: ErrorKind.Closed }
 			: { kind: ErrorKind.Disconnected, method };
