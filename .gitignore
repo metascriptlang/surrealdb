@@ -1,0 +1,8 @@
+out/
+*.o
+*.a
+*.dylib
+*.so
+*.rsp
+.metascript-cache/
+.DS_Store
