@@ -200,7 +200,8 @@ async function run(): Promise<void> {
 		events.push(value.action);
 		if (value.action == LiveAction.Create) {
 			const id = value.record;
-			db.selectRecord<Post>(id).then((reread: Result<Post | null, SurrealError>) => {
+			// Parked at ~/metascript/.inbox/compiler/2026-12-24-then-callback-that-narrows-a-nullable-struct-infers-no-return-type.md: drop `: void`.
+			db.selectRecord<Post>(id).then((reread: Result<Post | null, SurrealError>): void => {
 				// Parked at ~/metascript/.inbox/compiler/2026-10-24-cast-of-a-null-tested-nullable-struct-field-reads-the-maybe-on-c.md: narrow a local, not reread.value.
 				const found = reread.ok ? reread.value : null;
 				fromCallback.push(found != null ? found.title : "error");
@@ -210,9 +211,10 @@ async function run(): Promise<void> {
 	check(subscription.ok, "live select on a table");
 	const liveId = recordId(posts, "live");
 	await db.createRecord<Post>(liveId, post("live", 1));
+	for (let i = 0; i < 50 && fromCallback.length < 1; i += 1) await sleep(20);
 	await db.update<Post>(liveId, post("live", 2));
 	await db.remove(liveId);
-	for (let i = 0; i < 50 && (events.length < 3 || fromCallback.length < 1); i += 1) await sleep(20);
+	for (let i = 0; i < 50 && events.length < 3; i += 1) await sleep(20);
 	check(events.length == 3 && events[0] == LiveAction.Create && events[1] == LiveAction.Update &&
 		events[2] == LiveAction.Delete, `live delivers create, update, delete (${events.length})`);
 	check(fromCallback.length == 1 && fromCallback[0] == "live", "a live callback issues an RPC");
