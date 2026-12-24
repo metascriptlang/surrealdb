@@ -91,12 +91,12 @@ export function uuidValue(uuid: string): CborValue {
 	const hex = uuid.replaceAll("-", "");
 	if (hex.byteLength() != 32) return cborTag(TAG_UUID_TEXT, cborText(uuid));
 	const bytes = Buffer.fromString(hex, "hex");
-	if (bytes.byteLength() != 16) return cborTag(TAG_UUID_TEXT, cborText(uuid));
+	if (bytes.byteLength != 16) return cborTag(TAG_UUID_TEXT, cborText(uuid));
 	return cborTag(TAG_UUID, cborBytes(bytes));
 }
 
 export function uuidText(bytes: Buffer): string | null {
-	if (bytes.byteLength() != 16) return null;
+	if (bytes.byteLength != 16) return null;
 	const hex = bytes.toHex();
 	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-` +
 		`${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
